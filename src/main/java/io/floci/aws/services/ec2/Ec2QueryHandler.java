@@ -26,6 +26,7 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 
 import static io.floci.aws.services.ec2.Ec2QueryProtocol.boolParam;
 import static io.floci.aws.services.ec2.Ec2QueryProtocol.booleanResponse;
@@ -56,6 +57,8 @@ public class Ec2QueryHandler {
 
     /** The gateway id a route table's built-in route carries (see Ec2Service#createRouteTable). */
     private static final String LOCAL_GATEWAY_ID = "local";
+    /** An instance id as AWS forms one; another is malformed rather than missing (measured). */
+    private static final Pattern WELL_FORMED_INSTANCE_ID = Pattern.compile("^i-[0-9a-f]{8}([0-9a-f]{9})?$");
 
     /**
      * The resource types CreateImage and CopyImage can tag: the AMI either action creates and
@@ -1576,6 +1579,12 @@ public class Ec2QueryHandler {
 
     private Response handleStopInstances(MultivaluedMap<String, String> p, String region) {
         List<String> ids = getList(p, "InstanceId");
+        // An id AWS wouldn't form is refused as malformed, as AWS refuses it, a dry run included (measured).
+        for (String id : ids) {
+            if (!WELL_FORMED_INSTANCE_ID.matcher(id).matches()) {
+                throw new AwsException("InvalidInstanceID.Malformed", "The instance ID '" + id + "' is malformed", 400);
+            }
+        }
         List<Map<String, String>> changes = service.stopInstances(region, ids, dryRun(p));
         return xmlResponse(buildInstanceStateChangeXml("StopInstancesResponse", changes));
     }
@@ -1791,15 +1800,12 @@ public class Ec2QueryHandler {
             throw new AwsException("InvalidParameterCombination", "You can specify only one attribute at a time.",
                     400);
         }
-        boolean dryRun = dryRun(p);
-        if (dryRun || !blockDeviceMappings.isEmpty()) {
+        // A dry run is answered once the request is well formed, before the instance is looked up, as AWS answers
+        // one naming an instance that doesn't exist, or changing the type of a running one (measured).
+        checkDryRun(p);
+        if (!blockDeviceMappings.isEmpty()) {
             service.checkInstanceAttributeChange(region, instanceId, userDataEncoded != null, attrName, groupIds);
-            if (!blockDeviceMappings.isEmpty()) {
-                service.checkInstanceBlockDeviceMappings(region, instanceId, blockDeviceMappings);
-            }
-            if (dryRun) {
-                throw Ec2Service.dryRunOperation();
-            }
+            service.checkInstanceBlockDeviceMappings(region, instanceId, blockDeviceMappings);
         }
         if (userDataEncoded != null) {
             service.modifyInstanceUserData(region, instanceId, userData, userDataEncoded);

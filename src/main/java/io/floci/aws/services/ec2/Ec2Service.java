@@ -5909,16 +5909,16 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
     }
 
     /**
-     * As above; with {@code dryRun} every instance must exist, and the request is then answered with
-     * DryRunOperation, no instance's monitoring changed.
+     * As above; with {@code dryRun} the request is answered with DryRunOperation before any instance is looked up,
+     * as AWS answers MonitorInstances and UnmonitorInstances naming one that doesn't exist (measured). No
+     * instance's monitoring is changed.
      */
     public List<String> setInstanceMonitoring(String region, List<String> instanceIds, boolean enabled,
                                               boolean dryRun) {
-        ensureDefaultResources(region);
         if (dryRun) {
-            instanceIds.forEach(id -> getRequiredInstance(region, id));
             throw dryRunOperation();
         }
+        ensureDefaultResources(region);
         List<String> changed = new ArrayList<>();
         for (String id : instanceIds) {
             Instance inst = getRequiredInstance(region, id);
@@ -6492,10 +6492,10 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
     }
 
     /**
-     * ModifyInstanceAttribute's checks for a dry run, in the order the change makes them, changing
-     * nothing: with any part to change, the instance exists; new user data needs it stopped; each
-     * security group exists in the instance's VPC. With nothing to change, as for the change, there
-     * is nothing to check.
+     * ModifyInstanceAttribute's checks, in the order the change makes them, changing nothing: with any part to
+     * change, the instance exists; new user data needs it stopped; each security group exists in the instance's
+     * VPC. With nothing to change, as for the change, there is nothing to check. A block device mapping change runs
+     * them before its own checks, so it refuses nothing it would have changed.
      */
     public void checkInstanceAttributeChange(String region, String instanceId, boolean userData,
                                              String attribute, List<String> groupIds) {
