@@ -1566,7 +1566,8 @@ class KmsIntegrationTest {
     }
 
     @Test
-    void retireGrantReturnsNotFoundForInvalidToken() {
+    void retireGrantReturnsInvalidGrantTokenForInvalidToken() {
+        // As AWS refuses a grant token KMS didn't give (measured).
         given()
                 .header("X-Amz-Target", "TrentService.RetireGrant")
                 .contentType(KMS_CONTENT_TYPE)
@@ -1574,7 +1575,7 @@ class KmsIntegrationTest {
                 .when().post("/")
                 .then()
                 .statusCode(400)
-                .body("__type", equalTo("NotFoundException"));
+                .body("__type", equalTo("InvalidGrantTokenException"));
     }
 
     @Test
