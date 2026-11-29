@@ -23,8 +23,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 
 /**
  * DryRun on the VPC, subnet, internet gateway, route table and security group rule calls is answered with
- * DryRunOperation and HTTP 412 once the request has passed the checks the real call makes, and changes nothing.
- * A dry run the real call would refuse keeps that call's error.
+ * DryRunOperation and HTTP 412, and changes nothing. Each answers as AWS does (measured in us-east-1): DeleteVpc,
+ * CreateSubnet, DeleteSubnet, AttachInternetGateway, DeleteInternetGateway, CreateRoute, DeleteRoute and
+ * RevokeSecurityGroupEgress once the request is well formed, before anything it names is looked up;
+ * AuthorizeSecurityGroupIngress and RevokeSecurityGroupIngress once their group exists, without matching their
+ * rules against the group's. Otherwise a dry run the real call would refuse keeps that call's error.
  *
  * <p>No case changes the network, so every case shares one, built once for the class.
  */
@@ -42,6 +45,12 @@ class Ec2VpcDryRunIntegrationTest {
     /** One TCP port from 10.0.0.0/8, in an IpPermissions member; each request below gives the port it adds. */
     private static final String PERMISSION = "IpPermissions.1.IpProtocol=tcp IpPermissions.1.FromPort=%1$d"
             + " IpPermissions.1.ToPort=%1$d IpPermissions.1.IpRanges.1.CidrIp=10.0.0.0/8";
+    /** The group's ingress rule, as a permission. */
+    private static final String PERMISSION_22 = "IpPermissions.1.IpProtocol=tcp IpPermissions.1.FromPort=22"
+            + " IpPermissions.1.ToPort=22 IpPermissions.1.IpRanges.1.CidrIp=10.0.0.0/8";
+    /** A permission the group doesn't have. */
+    private static final String PERMISSION_9999 = "IpPermissions.1.IpProtocol=tcp IpPermissions.1.FromPort=9999"
+            + " IpPermissions.1.ToPort=9999 IpPermissions.1.IpRanges.1.CidrIp=10.0.0.0/8";
 
     /** The fixture's ids by the names the requests below give them in braces, such as {vpc}. */
     private static final Map<String, String> IDS = new HashMap<>();
@@ -161,22 +170,14 @@ class Ec2VpcDryRunIntegrationTest {
     /** The real call refuses each of these; its dry run keeps the same error, and neither changes anything. */
     @ParameterizedTest
     @CsvSource(delimiter = '|', value = {
-            "DeleteVpc | VpcId={vpc} | DependencyViolation",
-            "DeleteVpc | VpcId=" + MISSING_VPC + " | InvalidVpcID.NotFound",
-            "DeleteSubnet | SubnetId={subnet} | DependencyViolation",
-            "DeleteSubnet | SubnetId=subnet-0123456789abcdef0 | InvalidSubnetID.NotFound",
             "CreateInternetGateway | TagSpecification.1.ResourceType=internet-gateway"
                     + " TagSpecification.1.Tag.1.Key=aws:dry-run | InvalidParameterValue",
-            "AttachInternetGateway | InternetGatewayId={spareGateway} VpcId=" + MISSING_VPC + " | InvalidVpcID.NotFound",
             "DetachInternetGateway | InternetGatewayId=" + MISSING_GATEWAY + " VpcId={vpc}"
                     + " | InvalidInternetGatewayID.NotFound",
-            "DeleteInternetGateway | InternetGatewayId=" + MISSING_GATEWAY + " | InvalidInternetGatewayID.NotFound",
             "CreateRouteTable | VpcId=" + MISSING_VPC + " | InvalidVpcID.NotFound",
             "DeleteRouteTable | RouteTableId=" + MISSING_TABLE + " | InvalidRouteTableID.NotFound",
             "AssociateRouteTable | RouteTableId=" + MISSING_TABLE + " SubnetId={freeSubnet}"
                     + " | InvalidRouteTableID.NotFound",
-            "DeleteRoute | RouteTableId={table} DestinationCidrBlock=10.0.0.0/16 | InvalidParameterValue",
-            "DeleteRoute | RouteTableId={table} DestinationCidrBlock=10.9.0.0/16 | InvalidRoute.NotFound",
             "DeleteRoute | RouteTableId={table} | MissingParameter",
             "AuthorizeSecurityGroupIngress | GroupId=" + MISSING_GROUP + " IpPermissions.1.IpProtocol=-1"
                     + " | InvalidGroup.NotFound",
@@ -190,10 +191,6 @@ class Ec2VpcDryRunIntegrationTest {
                     + " | InvalidGroup.NotFound",
             "RevokeSecurityGroupIngress | GroupId=" + MISSING_GROUP + " IpPermissions.1.IpProtocol=-1"
                     + " | InvalidGroup.NotFound",
-            "RevokeSecurityGroupIngress | GroupId={group} SecurityGroupRuleId.1={egressRule}"
-                    + " | InvalidSecurityGroupRuleId.NotFound",
-            "RevokeSecurityGroupEgress | GroupId={group} SecurityGroupRuleId.1=" + MISSING_RULE
-                    + " | InvalidSecurityGroupRuleId.NotFound",
             "ModifySecurityGroupRules | GroupId=" + MISSING_GROUP + " SecurityGroupRule.1.SecurityGroupRuleId="
                     + MISSING_RULE + " | InvalidGroup.NotFound",
             "ModifySecurityGroupRules | GroupId={group} SecurityGroupRule.1.SecurityGroupRuleId=" + MISSING_RULE
@@ -207,6 +204,60 @@ class Ec2VpcDryRunIntegrationTest {
             request(action, params(params)).formParam("DryRun", dryRun).post("/").then()
                     .statusCode(400)
                     .body("Response.Errors.Error.Code", equalTo(code));
+        }
+
+        assertEquals(before, snapshot());
+    }
+
+    /**
+     * A dry run the real call would refuse for what it names, or for their state, is answered with DryRunOperation
+     * all the same, as AWS answers it (measured), and nothing changes: a VPC with a subnet and a gateway, or one
+     * that doesn't exist; a subnet in use or missing; a gateway attached or missing, or attached already; a route
+     * to a gateway or in a table that doesn't exist, or absent, or the local one; a subnet overlapping another or
+     * outside its VPC's range; a rule the group has already, or doesn't have; an egress revoke in a group that
+     * doesn't exist.
+     */
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "DeleteVpc | VpcId={vpc} | DependencyViolation",
+            "DeleteVpc | VpcId=" + MISSING_VPC + " | InvalidVpcID.NotFound",
+            "DeleteSubnet | SubnetId={subnet} | DependencyViolation",
+            "DeleteSubnet | SubnetId=subnet-0123456789abcdef0 | InvalidSubnetID.NotFound",
+            "CreateSubnet | VpcId={vpc} CidrBlock=10.0.1.0/24 | InvalidSubnet.Conflict",
+            "CreateSubnet | VpcId={vpc} CidrBlock=10.98.0.0/24 | InvalidSubnet.Range",
+            "AttachInternetGateway | InternetGatewayId={spareGateway} VpcId=" + MISSING_VPC + " | InvalidVpcID.NotFound",
+            "AttachInternetGateway | InternetGatewayId={gateway} VpcId={vpc} | ''",
+            "DeleteInternetGateway | InternetGatewayId=" + MISSING_GATEWAY + " | InvalidInternetGatewayID.NotFound",
+            "DeleteInternetGateway | InternetGatewayId={gateway} | ''",
+            "CreateRoute | RouteTableId={spareTable} DestinationCidrBlock=0.0.0.0/0 GatewayId=" + MISSING_GATEWAY
+                    + " | ''",
+            "CreateRoute | RouteTableId=" + MISSING_TABLE + " DestinationCidrBlock=0.0.0.0/0 GatewayId={gateway}"
+                    + " | InvalidRouteTableID.NotFound",
+            "DeleteRoute | RouteTableId={table} DestinationCidrBlock=10.0.0.0/16 | InvalidParameterValue",
+            "DeleteRoute | RouteTableId={table} DestinationCidrBlock=10.9.0.0/16 | InvalidRoute.NotFound",
+            "AuthorizeSecurityGroupIngress | GroupId={group} " + PERMISSION_22 + " | ''",
+            "RevokeSecurityGroupIngress | GroupId={group} " + PERMISSION_9999 + " | ''",
+            "RevokeSecurityGroupIngress | GroupId={group} SecurityGroupRuleId.1={egressRule}"
+                    + " | InvalidSecurityGroupRuleId.NotFound",
+            "RevokeSecurityGroupEgress | GroupId=" + MISSING_GROUP + " IpPermissions.1.IpProtocol=-1"
+                    + " IpPermissions.1.IpRanges.1.CidrIp=0.0.0.0/0 | InvalidGroup.NotFound",
+            "RevokeSecurityGroupEgress | GroupId={group} SecurityGroupRuleId.1=" + MISSING_RULE
+                    + " | InvalidSecurityGroupRuleId.NotFound"
+    })
+    void aDryRunTheRealCallWouldRefuseIsAnsweredWithDryRunOperation(String action, String params,
+                                                                   String realCallsError) {
+        String before = snapshot();
+
+        request(action, params(params)).formParam("DryRun", "true").post("/").then()
+                .statusCode(412)
+                .body("Response.Errors.Error.Code", equalTo("DryRunOperation"));
+        // Left out where Floci's real call doesn't refuse the request as AWS's does: a gateway attached again or
+        // deleted while attached, a route to a gateway that doesn't exist, a duplicate rule, a revoke of an absent
+        // one. Those are the real calls' to fix, not their dry runs'.
+        if (!realCallsError.isEmpty()) {
+            request(action, params(params)).post("/").then()
+                    .statusCode(400)
+                    .body("Response.Errors.Error.Code", equalTo(realCallsError));
         }
 
         assertEquals(before, snapshot());
