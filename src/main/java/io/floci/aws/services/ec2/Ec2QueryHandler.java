@@ -7182,8 +7182,12 @@ public class Ec2QueryHandler {
         String kmsKeyId = p.getFirst("KmsKeyId");
 
         List<Tag> volumeTags = parseTagsForResource(p, "volume");
-        // Answered once the parameters and tags are read, everything a real create checks, so a
-        // dry run stores no volume and creates no backing file.
+        if (sizeStr == null && snapshotId == null) {
+            throw new AwsException("MissingParameter", "The request must contain the parameter size/snapshot", 400);
+        }
+        service.checkVolumeSource(region, availabilityZone, snapshotId);
+        // Answered once the parameters and tags are read and the zone and snapshot found, as AWS answers it
+        // (measured), so a dry run stores no volume and creates no backing file.
         checkDryRun(p);
 
         Volume vol = service.createVolume(region, availabilityZone, volumeType, size,

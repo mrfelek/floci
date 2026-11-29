@@ -226,6 +226,8 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
     private static final long DEFAULT_AMAZON_SIDE_ASN = 64512L;
     private static final Pattern DEVICE_NAME_PATTERN = Pattern.compile("^(/dev/)?[a-zA-Z0-9/_-]+$");
     private static final Pattern TRANSIT_GATEWAY_ID_PATTERN = Pattern.compile("^tgw-[0-9a-f]{8}([0-9a-f]{9})?$");
+    /** A volume id as AWS forms one; another is malformed rather than missing (measured). */
+    private static final Pattern WELL_FORMED_VOLUME_ID = Pattern.compile("^vol-[0-9a-f]{8}([0-9a-f]{9})?$");
     private static final Pattern TRANSIT_GATEWAY_ROUTE_TABLE_ID_PATTERN =
             Pattern.compile("^tgw-rtb-[0-9a-f]{8}([0-9a-f]{9})?$");
     private static final Pattern TRANSIT_GATEWAY_ATTACHMENT_ID_PATTERN =
@@ -16318,6 +16320,20 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
     }
 
     /**
+     * Refuses a CreateVolume whose zone or snapshot doesn't exist, as AWS refuses it, its dry run included
+     * (measured): InvalidZone.NotFound for a zone the region doesn't have, InvalidSnapshot.NotFound for a snapshot
+     * it doesn't hold. Either left out is not checked.
+     */
+    public void checkVolumeSource(String region, String availabilityZone, String snapshotId) {
+        if (isSet(availabilityZone) && !isModelledAvailabilityZone(region, availabilityZone)) {
+            throw new AwsException("InvalidZone.NotFound", "The zone '" + availabilityZone + "' does not exist.", 400);
+        }
+        if (isSet(snapshotId) && snapshots.get(key(region, snapshotId)).isEmpty()) {
+            throw new AwsException("InvalidSnapshot.NotFound", "Snapshot does not exist", 400);
+        }
+    }
+
+    /**
      * Creates a volume with the KMS key CreateVolume names. An encrypted volume keeps that key as
      * given, a key id, key ARN, alias name or alias ARN, without checking it against KMS, as the
      * region's default EBS key is not checked; AWS itself checks it only after answering. An
@@ -16446,24 +16462,30 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
     }
 
     /**
-     * As above; with {@code dryRun} the volume must still exist and be detached, and the request
-     * is then answered with DryRunOperation, the volume and its backing storage left in place.
+     * As above; with {@code dryRun} the volume must still exist, and the request is then answered with
+     * DryRunOperation whether it is attached or not, as AWS answers it (measured), the volume and its backing
+     * storage left in place.
      */
     public void deleteVolume(String region, String volumeId, boolean dryRun) {
         if (volumeId == null || volumeId.isBlank()) {
             throw new AwsException("MissingParameter", "The parameter VolumeId is missing", 400);
+        }
+        if (!WELL_FORMED_VOLUME_ID.matcher(volumeId).matches()) {
+            throw new AwsException("InvalidParameterValue", "The volume ID '" + volumeId + "' is malformed", 400);
         }
         withVolumeLock(volumeId, () -> {
             ensureDefaultResources(region);
             Volume volume = volumes.get(key(region, volumeId)).flatMap(v -> settleEndedHolders(region, v))
                     .orElseThrow(() -> new AwsException("InvalidVolume.NotFound",
                             "The volume '" + volumeId + "' does not exist.", 400));
+            // A dry run is answered once the volume exists, before its attachments are checked, as AWS answers one
+            // deleting an attached volume (measured).
+            if (dryRun) {
+                throw dryRunOperation();
+            }
             if ("in-use".equals(volume.getState()) || !volume.getAttachments().isEmpty()) {
                 throw new AwsException("VolumeInUse",
                         "Volume " + volumeId + " is currently attached to an instance", 400);
-            }
-            if (dryRun) {
-                throw dryRunOperation();
             }
             if (volumeBlockDeviceManager != null && volumeBlockDeviceManager.isAvailable()) {
                 if (!volumeBlockDeviceManager.deleteVolume(volumeId)) {
@@ -16755,8 +16777,9 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
     }
 
     /**
-     * As above; with {@code dryRun} the volume, the instance and the device pass every check an
-     * attachment makes, and the request is then answered with DryRunOperation, nothing attached.
+     * As above; with {@code dryRun} the volume and the instance must exist and the request be well formed, and it is
+     * then answered with DryRunOperation, before the volume's and the device's use are checked, as AWS answers one
+     * attaching a volume in use (measured). Nothing is attached.
      */
     public VolumeAttachment attachVolume(String region, String volumeId, String instanceId, String device,
                                          boolean dryRun) {
@@ -16807,6 +16830,11 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                             "' and instance '" + inst.getInstanceId() +
                             "' must be in the same Availability Zone", 400);
         }
+        // A dry run is answered before the volume's and the device's use is checked, as AWS answers one attaching a
+        // volume in use (measured).
+        if (dryRun) {
+            throw dryRunOperation();
+        }
         if (!"available".equals(volume.getState())) {
             throw new AwsException("VolumeInUse",
                     "Volume '" + volumeId + "' is already attached", 400);
@@ -16828,9 +16856,6 @@ public class Ec2Service implements ContainerTeardown, ResourceProvider, Resettab
                     }
                 }
             }
-        }
-        if (dryRun) {
-            throw dryRunOperation();
         }
 
         if (volumeBlockDeviceManager != null) {

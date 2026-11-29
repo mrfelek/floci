@@ -1388,12 +1388,12 @@ missing. `DescribeNetworkInterfaces` and `DescribeNetworkInterfacePermissions` r
 
 | Action | Description |
 |--------|-------------|
-| CreateVolume | Creates an EBS volume record. |
+| CreateVolume | Creates an EBS volume record. A zone the region doesn't have is refused with `InvalidZone.NotFound`, a snapshot it doesn't hold with `InvalidSnapshot.NotFound`, and a request with neither `Size` nor `SnapshotId` with `MissingParameter`, a dry run included, as AWS answers it (measured); `DryRun=true` is answered with `DryRunOperation` after those checks and creates nothing. |
 | DescribeVolumes | Lists or returns stored EBS volume records. |
-| DeleteVolume | Deletes an EBS volume record. |
+| DeleteVolume | Deletes an EBS volume record. A volume id AWS wouldn't form is refused as malformed (`InvalidParameterValue`). `DryRun=true` is answered with `DryRunOperation` once the volume exists, attached or not, as AWS answers it (measured). |
 | ModifyVolume | Modifies size, type, IOPS, throughput, or multi-attach settings of an EBS volume record. |
 | DescribeVolumesModifications | Reports the current modification state for EBS volumes, filterable by volume ID and state. |
-| AttachVolume | Attaches a volume to an instance at the requested device; returns the attachment in `attaching` state. |
+| AttachVolume | Attaches a volume to an instance at the requested device; returns the attachment in `attaching` state. `DryRun=true` is answered with `DryRunOperation` once the volume and the instance exist, before the volume's and the device's use are checked, as AWS answers it (measured). |
 | DetachVolume | Detaches a volume from an instance, optionally forced; returns the attachment in `detaching` state. |
 
 An encrypted volume reports the KMS key it was created with as `kmsKeyId` in `CreateVolume` and `DescribeVolumes`: the `KmsKeyId` of the `CreateVolume` request or of the launch's block device mapping (a launch template's included), or else the region's default EBS key as `GetEbsDefaultKmsKeyId` reported it then (`alias/aws/ebs` until `ModifyEbsDefaultKmsKeyId` sets another). Keys are kept as given (a key id, key ARN, alias name or alias ARN) and are not checked against KMS; AWS reports the key's ARN, and fails the volume later when the key cannot be used. A volume that is not encrypted has no key. AWS refuses a `KmsKeyId` without `Encrypted=true`, even with encryption by default on; Floci accepts it, and the volume keeps the key only when encryption by default, or for a launch volume an encrypted snapshot, makes it encrypted. A launch volume encrypted only by its snapshot and naming no key gets the region's default key, where AWS keeps the snapshot's: snapshots record no key. Volumes stored before Floci kept keys report none.

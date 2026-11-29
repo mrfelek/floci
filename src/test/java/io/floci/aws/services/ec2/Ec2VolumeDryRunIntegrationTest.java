@@ -28,10 +28,11 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
 /**
- * DryRun on the volume and tag calls the EBS CSI driver makes is answered with DryRunOperation and
- * HTTP 412 once the request has passed every check the real call makes, and it changes nothing: no
- * volume is created or deleted, no attachment made or ended, no tag written or removed, and no
- * backing device touched. The driver's controller sends a dry run CreateVolume each time it starts.
+ * DryRun on the volume and tag calls the EBS CSI driver makes is answered as AWS answers it (measured in
+ * us-east-1): with DryRunOperation and HTTP 412 once the request is well formed and names resources that exist,
+ * without the checks of their state the real call makes (a volume in use or attached), and it changes nothing:
+ * no volume is created or deleted, no attachment made or ended, no tag written or removed, and no backing device
+ * touched. The driver's controller sends a dry run CreateVolume each time it starts.
  *
  * <p>No case changes the fixture, so every case shares one, built once for the class. It is built before
  * the first case installs its mock block device manager, so each case's mock sees only that case's calls.
@@ -43,6 +44,7 @@ class Ec2VolumeDryRunIntegrationTest {
     /** The class works in an account of its own, so DescribeVolumes lists only the fixture's volumes. */
     private static final String ACCOUNT = "726100000001";
     private static final String MISSING_VOLUME = "vol-0123456789abcdef0";
+    private static final String MISSING_SNAPSHOT = "snap-0123456789abcdef0";
     private static final String VOLUME = "DescribeVolumesResponse.volumeSet.item";
     private static final String INSTANCE = "DescribeInstancesResponse.reservationSet.item.instancesSet.item";
 
@@ -105,15 +107,23 @@ class Ec2VolumeDryRunIntegrationTest {
         verify(blockDevices, never()).detachVolume(any(), any(), anyString());
     }
 
-    /** A dry run the real call would refuse keeps the real call's error, and changes nothing either. */
+    /**
+     * A dry run the real call would refuse keeps the real call's error, and changes nothing either: a malformed
+     * request, or a volume, zone or snapshot that doesn't exist, as AWS refuses them on a dry run (measured).
+     */
     @ParameterizedTest
     @CsvSource({
-            "delete-attached-volume, VolumeInUse",
             "delete-missing-volume, InvalidVolume.NotFound",
-            "attach-volume-in-use, VolumeInUse",
+            "delete-malformed-volume, InvalidParameterValue",
+            "attach-missing-volume, InvalidVolume.NotFound",
+            "detach-missing-volume, InvalidVolume.NotFound",
             "detach-available-volume, InvalidVolume.NotAttached",
+            "create-volume-in-a-missing-zone, InvalidZone.NotFound",
+            "create-volume-from-a-missing-snapshot, InvalidSnapshot.NotFound",
+            "create-volume-without-size-or-snapshot, MissingParameter",
             "create-volume-with-reserved-tag, InvalidParameterValue",
             "tag-missing-volume, InvalidVolume.NotFound",
+            "tag-malformed-volume, InvalidID",
             "untag-reserved-key, InvalidParameterValue"
     })
     void aDryRunTheRealCallWouldRefuseKeepsItsError(String request, String errorCode) {
@@ -125,6 +135,33 @@ class Ec2VolumeDryRunIntegrationTest {
         refused(request).post("/").then()
                 .statusCode(400)
                 .body("Response.Errors.Error.Code", equalTo(errorCode));
+
+        assertEquals(before, volumes());
+    }
+
+    /**
+     * A dry run the real call would refuse for the state of a volume it names is answered with DryRunOperation
+     * all the same, as AWS answers it (measured): deleting an attached volume, attaching one in use, untagging a
+     * volume that doesn't exist. Nothing changes.
+     */
+    @ParameterizedTest
+    @CsvSource({
+            "delete-attached-volume, VolumeInUse",
+            "attach-volume-in-use, VolumeInUse",
+            "untag-missing-volume, ''"
+    })
+    void aDryRunTheRealCallWouldRefuseForAVolumesStateIsAnsweredWithDryRunOperation(String request,
+                                                                                   String realCallsError) {
+        List<String> before = volumes();
+
+        refused(request).formParam("DryRun", "true").post("/").then()
+                .statusCode(412)
+                .body("Response.Errors.Error.Code", equalTo("DryRunOperation"));
+        if (!realCallsError.isEmpty()) {
+            refused(request).post("/").then()
+                    .statusCode(400)
+                    .body("Response.Errors.Error.Code", equalTo(realCallsError));
+        }
 
         assertEquals(before, volumes());
     }
@@ -174,6 +211,18 @@ class Ec2VolumeDryRunIntegrationTest {
         return switch (request) {
             case "delete-attached-volume" -> request("DeleteVolume", "VolumeId", attachedVolumeId);
             case "delete-missing-volume" -> request("DeleteVolume", "VolumeId", MISSING_VOLUME);
+            case "delete-malformed-volume" -> request("DeleteVolume", "VolumeId", "vol-xyz");
+            case "attach-missing-volume" -> request("AttachVolume", "VolumeId", MISSING_VOLUME,
+                    "InstanceId", instanceId, "Device", "/dev/xvdg");
+            case "detach-missing-volume" -> request("DetachVolume", "VolumeId", MISSING_VOLUME);
+            case "create-volume-in-a-missing-zone" -> request("CreateVolume",
+                    "AvailabilityZone", zone.substring(0, zone.length() - 1) + "zz", "Size", "1");
+            case "create-volume-from-a-missing-snapshot" -> request("CreateVolume", "AvailabilityZone", zone,
+                    "Size", "1", "SnapshotId", MISSING_SNAPSHOT);
+            case "create-volume-without-size-or-snapshot" -> request("CreateVolume", "AvailabilityZone", zone);
+            case "tag-malformed-volume" -> request("CreateTags", "ResourceId.1", "vol-xyz",
+                    "Tag.1.Key", "team", "Tag.1.Value", "compute");
+            case "untag-missing-volume" -> request("DeleteTags", "ResourceId.1", MISSING_VOLUME, "Tag.1.Key", "team");
             case "attach-volume-in-use" -> request("AttachVolume", "VolumeId", attachedVolumeId,
                     "InstanceId", instanceId, "Device", "/dev/xvdh");
             case "detach-available-volume" -> request("DetachVolume", "VolumeId", availableVolumeId);
